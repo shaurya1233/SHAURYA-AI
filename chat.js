@@ -1,28 +1,73 @@
-export default async function handler(req, res) {
-  res.setHeader('Cache-Control', 'no-store');
-  if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) return res.status(503).json({ error: 'Server is not configured. Add GEMINI_API_KEY in your hosting environment variables.' });
-  try {
-    const body = req.body || {};
-    const model = String(body.model || process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
-    if (!/^[A-Za-z0-9._-]{1,100}$/.test(model)) return res.status(400).json({ error: 'Invalid model identifier' });
-    const messages = Array.isArray(body.messages) ? body.messages : [];
-    const contents = messages.filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
-      .map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content.slice(0, 100000) }] }));
-    if (!contents.length || contents[contents.length - 1].role !== 'user') return res.status(400).json({ error: 'A user message is required.' });
-    const temperature = Number(body.temperature ?? 0.7);
-    const payload = { contents, generationConfig: { temperature: Number.isFinite(temperature) ? Math.min(2, Math.max(0, temperature)) : 0.7 } };
-    if (typeof body.system === 'string' && body.system.trim()) payload.systemInstruction = { parts: [{ text: body.system.slice(0, 12000) }] };
-    const upstream = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }, body: JSON.stringify(payload), signal: AbortSignal.timeout(90000)
-    });
-    const raw = await upstream.text(); let data; try { data = JSON.parse(raw); } catch { data = {}; }
-    if (!upstream.ok) return res.status(upstream.status >= 500 ? 502 : upstream.status).json({ error: data?.error?.message || `Gemini request failed (${upstream.status})` });
-    const reply = (data.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
-    if (!reply) return res.status(502).json({ error: 'Gemini returned no text.' });
-    return res.status(200).json({ reply, model });
-  } catch (error) {
-    return res.status(500).json({ error: error.name === 'TimeoutError' ? 'Gemini request timed out. Try again.' : 'The AI service could not complete the request.' });
+// Vercel serverless function: POST /api/chat
+// Set GEMINI_API_KEY in Vercel -> Project Settings -> Environment Variables.
+// Never put the key in index.html or commit it to GitHub.
+
+const MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+
+module.exports = async function handler(req, res) {
+  res.setHeader("Cache-Control", "no-store");
+
+  if (req.method !== "POST") {
+    res.setHeader("Allow", "POST");
+    return res.status(405).json({ error: "Method not allowed" });
   }
-}
+
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    return res.status(500).json({
+      error: "Server is missing GEMINI_API_KEY. Add it in Vercel Environment Variables."
+    });
+  }
+
+  try {
+    const body = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
+    const contents = body && Array.isArray(body.contents) ? body.contents : null;
+
+    if (!contents || contents.length === 0 || contents.length > 30) {
+      return res.status(400).json({ error: "Invalid conversation. Please send between 1 and 30 messages." });
+    }
+
+    // Keep only valid user/model turns and limit request size.
+    const safeContents = contents.map((item) => {
+      if (!item || !["user", "model"].includes(item.role) || !Array.isArray(item.parts)) {
+        throw new Error("Invalid message format.");
+      }
+      const text = item.parts.map((part) => (part && typeof part.text === "string" ? part.text : "")).join("");
+      if (!text.trim() || text.length > 12000) throw new Error("Message is empty or too long.");
+      return { role: item.role, parts: [{ text }] };
+    });
+
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(MODEL)}:generateContent`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey
+        },
+        body: JSON.stringify({
+          contents: safeContents,
+          generationConfig: { temperature: 0.7, maxOutputTokens: 2048 }
+        })
+      }
+    );
+
+    const result = await response.json();
+    if (!response.ok) {
+      const message = result && result.error && result.error.message
+        ? result.error.message
+        : "Gemini request failed.";
+      return res.status(response.status >= 500 ? 502 : response.status).json({ error: message });
+    }
+
+    const reply = result && result.candidates && result.candidates[0] &&
+      result.candidates[0].content && result.candidates[0].content.parts
+      ? result.candidates[0].content.parts.map((part) => part.text || "").join("")
+      : "";
+
+    if (!reply) return res.status(502).json({ error: "Gemini returned an empty response." });
+    return res.status(200).json({ reply });
+  } catch (error) {
+    return res.status(400).json({ error: error.message || "Invalid request." });
+  }
+};
